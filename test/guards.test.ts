@@ -191,9 +191,9 @@ describe('repository rules', () => {
   const lockEntries = (): [string, LockEntry][] => Object.entries((JSON.parse(readFileSync(path.join(VIDEO_ROOT, 'package-lock.json'), 'utf8')) as { packages: Record<string, LockEntry> }).packages);
   /** The package an entry installs: the name it records (an npm alias, or this project), else its path. */
   const lockName = ([key, entry]: [string, LockEntry]): string => entry.name ?? key.slice(key.lastIndexOf('node_modules/') + 'node_modules/'.length);
-  /** Every package that declares zod, under its own name or an npm alias. */
-  const zodDependents = (): { name: string; version: string; range: string }[] =>
-    lockEntries().flatMap((e) => Object.entries({ ...e[1].dependencies, ...e[1].optionalDependencies, ...e[1].peerDependencies }).filter(([dep, range]) => dep === 'zod' || range.startsWith('npm:zod@')).map(([, range]) => ({ name: lockName(e), version: e[1].version ?? '?', range })));
+  /** Every package that declares the dependency, under its own name or an npm alias. */
+  const dependents = (name: string): { name: string; version: string; range: string }[] =>
+    lockEntries().flatMap((e) => Object.entries({ ...e[1].dependencies, ...e[1].optionalDependencies, ...e[1].peerDependencies }).filter(([dep, range]) => dep === name || range.startsWith(`npm:${name}@`)).map(([, range]) => ({ name: lockName(e), version: e[1].version ?? '?', range })));
   /** zod copies bundled into other packages' files (zod 4's runtime with its version object), by package: npm resolves none of them. */
   let embedded: Record<string, string[]> | undefined;
   const embeddedZod = (): Record<string, string[]> => {
@@ -218,9 +218,38 @@ describe('repository rules', () => {
     return (embedded = Object.fromEntries(Object.keys(found).sort().map((k) => [k, [...found[k]!].sort()])));
   };
 
-  test('zod is overridden to exactly 4.6.6, the only dependency override, installed from the registry tarball', () => {
+  test('only the reviewed security overrides are allowed', () => {
+    assert.deepEqual(packageJson().overrides, { zod: '4.6.6', 'semver@7.5.3': '7.8.6', 'ws@8.21.0': '8.23.0' });
+  });
+
+  test('only the reviewed consumers use semver and ws, with fixed registry tarballs', () => {
+    const declarations = (name: string) => dependents(name).map((d) => `${d.name} ${d.range}`).sort();
+    assert.deepEqual(declarations('semver'), [
+      '@babel/core ^6.3.1', '@babel/helper-compilation-targets ^6.3.1', '@remotion/cli 7.5.3',
+      '@remotion/studio 7.5.3', '@remotion/studio-server 7.5.3', 'css-loader ^7.6.3',
+    ]);
+    assert.deepEqual(declarations('ws'), ['@remotion/renderer 8.21.0']);
+    const entries = lockEntries().filter((e) => ['semver', 'ws'].includes(lockName(e)));
+    assert.deepEqual(entries.map(([k]) => k).sort(), [
+      'node_modules/@babel/core/node_modules/semver', 'node_modules/@babel/helper-compilation-targets/node_modules/semver',
+      'node_modules/semver', 'node_modules/ws',
+    ]);
+    for (const [key, entry] of entries) {
+      const name = lockName([key, entry]);
+      const [version, integrity] = name === 'ws'
+        ? ['8.23.0', 'sha512-wCkmX8QMOrKjgO8HW2WyDbTSGeqkocxgDzS9iR79rEAexty6/2qzilx3Ag8Tqf9ykop3irLKle0MtVn5qjVnoQ==']
+        : key.startsWith('node_modules/@babel/')
+          ? ['6.3.2', 'sha512-GYrCADwpu6yV5OAvchkQ27Z5wwMxWAEMg5NNWjyHh/5DboFFqbdbvYNIvZouQpxXyeMPoTOh0vdPYKlf0ZswdQ==']
+          : ['7.8.6', 'sha512-9lpSSU4Mly3mrtruwLs1eLK6+gzbzqeBFwRNjIjE+9LuDpWdYctrQlQ3ej1Ilgi7gknpsTRnPoLP8DpCHqHIJw=='];
+      assert.equal(entry.version, version);
+      assert.equal(entry.resolved, `https://registry.npmjs.org/${name}/-/${name}-${version}.tgz`);
+      assert.equal(entry.integrity, integrity);
+      assert.equal(JSON.parse(readFileSync(path.join(VIDEO_ROOT, key, 'package.json'), 'utf8')).version, version);
+    }
+  });
+
+  test('zod is overridden to exactly 4.6.6 and installed from the registry tarball', () => {
     // zod 4.5.4, the version Remotion pins exactly, is GHSA-mrhx-c7xc-m3w5; 4.6.6 is the fixed release.
-    assert.deepEqual(packageJson().overrides, { zod: '4.6.6' });
     const zods = lockEntries().filter((e) => e[0] !== '' && lockName(e) === 'zod').map(([k, v]) => `${k}@${v.version}`);
     assert.deepEqual(zods, ['node_modules/zod@4.6.6'], 'one zod package in the lockfile (an alias counts), the fixed release');
     // The bytes, not only the label: an entry that says 4.6.6 but resolves another tarball installs that tarball.
@@ -240,7 +269,7 @@ describe('repository rules', () => {
   test("the zod override answers only Remotion's exact 4.5.4 pin", () => {
     // A dependent outside Remotion (this project included), or a Remotion that declares another zod, means the exception is
     // re-evaluated: it goes once the Remotion versions WalletWall uses resolve a fixed zod natively and that passes the renderer proof.
-    const declared = zodDependents();
+    const declared = dependents('zod');
     assert.ok(declared.length > 0, 'the scan has something to look for');
     const show = (ds: typeof declared): string[] => ds.map((d) => `${d.name}@${d.version} zod@${d.range}`);
     assert.deepEqual(show(declared.filter((d) => !/^(?:remotion|@remotion\/[\w.-]+)$/.test(d.name))), [], 'zod has a dependent outside Remotion: re-evaluate the override');
@@ -253,13 +282,13 @@ describe('repository rules', () => {
     assert.deepEqual(embeddedZod(), { '@remotion/codemods': ['4.5.4'], '@remotion/studio': ['4.5.4'], '@remotion/studio-protocol': ['4.5.4'] });
   });
 
-  test('no module in src/ or scripts/ imports zod, or a Remotion package but remotion, @remotion/bundler, and @remotion/renderer', () => {
+  test('no module in src/ or scripts/ imports zod, semver, ws, or a Remotion package but remotion, @remotion/bundler, and @remotion/renderer', () => {
     // What keeps zod, npm's and Remotion's embedded copies alike, off the render path (docs/CI.md, Dependency overrides).
     const own = sources.filter((f) => !f.startsWith(path.join(VIDEO_ROOT, 'test') + path.sep));
     assert.ok(own.length > 50, `scanned ${own.length} modules`);
     const imports = own.flatMap((f) => [...readFileSync(f, 'utf8').matchAll(/(?:\bfrom|\bimport|\brequire)\s*\(?\s*['"]((?:@[\w.-]+\/)?[\w.-]+)/g)].map((m) => ({ f, spec: m[1]! })));
     assert.ok(imports.some((i) => i.spec === '@remotion/renderer'), 'the scan sees package imports');
-    const outside = imports.filter(({ spec }) => spec === 'zod' || ((spec === 'remotion' || spec.startsWith('@remotion/')) && !['remotion', '@remotion/bundler', '@remotion/renderer'].includes(spec)));
+    const outside = imports.filter(({ spec }) => ['zod', 'semver', 'ws'].includes(spec) || ((spec === 'remotion' || spec.startsWith('@remotion/')) && !['remotion', '@remotion/bundler', '@remotion/renderer'].includes(spec)));
     assert.deepEqual(outside.map(({ f, spec }) => `${path.relative(VIDEO_ROOT, f)}: ${spec}`), []);
   });
 
@@ -282,7 +311,7 @@ describe('repository rules', () => {
     // zod's row, cell by cell: the packages that declare it (as the lockfile says), its advisory, and the owner's removal
     // condition, word for word.
     const [declaredBy = '', advisory = '', removal = ''] = rows.find((r) => r.name === 'zod')?.cells ?? [];
-    assert.deepEqual([...declaredBy.matchAll(/`((?:@remotion\/)?[\w.-]+)`/g)].map((m) => m[1]!).filter((n) => /^(?:remotion|@remotion\/)/.test(n)).sort(), [...new Set(zodDependents().map((d) => d.name))].sort(), 'the row names exactly the packages that declare zod');
+    assert.deepEqual([...declaredBy.matchAll(/`((?:@remotion\/)?[\w.-]+)`/g)].map((m) => m[1]!).filter((n) => /^(?:remotion|@remotion\/)/.test(n)).sort(), [...new Set(dependents('zod').map((d) => d.name))].sort(), 'the row names exactly the packages that declare zod');
     assert.match(advisory, /^GHSA-mrhx-c7xc-m3w5 /);
     assert.equal(removal, "the Remotion versions used by WalletWall natively resolve a non-vulnerable Zod version and the replacement passes WalletWall's renderer proof");
     // An exception, never presented as within Remotion's dependency contract; and what it cannot reach is named.
